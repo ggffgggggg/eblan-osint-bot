@@ -1,247 +1,316 @@
-import os, re, json, socket, ssl, asyncio, ipaddress
+import os, re, json, html, socket, ipaddress, asyncio, sqlite3, hashlib, logging, io, ssl
 from datetime import datetime, timezone
-from urllib.parse import urlparse
-
-import httpx
-import dns.resolver
+from urllib.parse import urlparse, quote
+import aiohttp
+import dns.asyncresolver
 import phonenumbers
-from phonenumbers import geocoder, carrier, timezone as phone_timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+from telegram.constants import ParseMode
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
-WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET', '').strip()
-RENDER_EXTERNAL_URL = os.getenv('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
-PORT = int(os.getenv('PORT', '10000'))
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("osint-ultimate-max")
 
-if not BOT_TOKEN:
-    raise RuntimeError('BOT_TOKEN is missing')
-if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
-    raise RuntimeError('WEBHOOK_SECRET must contain only A-Z, a-z, 0-9, _ or - (1-256 chars)')
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
+WEBHOOK_URL = (os.getenv("WEBHOOK_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip())
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "tg-hook").strip().strip("/")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_TOKEN", "").strip()
+DB_PATH = os.getenv("DB_PATH", "/tmp/osint_ultimate.sqlite3")
+BRAVE_API_KEY = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
+TIMEOUT = aiohttp.ClientTimeout(total=15, connect=6)
+LIMIT = asyncio.Semaphore(10)
 
-HTTP_HEADERS = {'User-Agent': 'OpenOSINTBot/2.0 (public-source research; contact: admin)'}
-USERNAME_SITES = [
-    ('GitHub', 'https://github.com/{}'), ('GitLab', 'https://gitlab.com/{}'),
-    ('Reddit', 'https://www.reddit.com/user/{}'), ('X', 'https://x.com/{}'),
-    ('Instagram', 'https://www.instagram.com/{}/'), ('TikTok', 'https://www.tiktok.com/@{}'),
-    ('YouTube', 'https://www.youtube.com/@{}'), ('Twitch', 'https://www.twitch.tv/{}'),
-    ('Pinterest', 'https://www.pinterest.com/{}/'), ('Medium', 'https://medium.com/@{}'),
-    ('Telegram', 'https://t.me/{}'), ('SoundCloud', 'https://soundcloud.com/{}'),
-    ('Behance', 'https://www.behance.net/{}'), ('Dribbble', 'https://dribbble.com/{}'),
-    ('CodePen', 'https://codepen.io/{}'), ('Keybase', 'https://keybase.io/{}'),
-    ('Mastodon.social', 'https://mastodon.social/@{}'), ('Hugging Face', 'https://huggingface.co/{}'),
+PLATFORMS = [
+("GitHub","https://github.com/{u}"),("GitLab","https://gitlab.com/{u}"),("Codeberg","https://codeberg.org/{u}"),
+("Reddit","https://www.reddit.com/user/{u}/"),("Pinterest","https://www.pinterest.com/{u}/"),
+("Medium","https://medium.com/@{u}"),("Dev.to","https://dev.to/{u}"),("Replit","https://replit.com/@{u}"),
+("Hacker News","https://news.ycombinator.com/user?id={u}"),("Keybase","https://keybase.io/{u}"),
+("Twitch","https://www.twitch.tv/{u}"),("YouTube","https://www.youtube.com/@{u}"),
+("TikTok","https://www.tiktok.com/@{u}"),("Instagram","https://www.instagram.com/{u}/"),
+("X","https://x.com/{u}"),("Facebook","https://www.facebook.com/{u}"),
+("Telegram","https://t.me/{u}"),("SoundCloud","https://soundcloud.com/{u}"),
+("Vimeo","https://vimeo.com/{u}"),("Behance","https://www.behance.net/{u}"),
+("Dribbble","https://dribbble.com/{u}"),("Gravatar","https://gravatar.com/{u}"),
+("Flickr","https://www.flickr.com/people/{u}/"),("Patreon","https://www.patreon.com/{u}"),
+("Ko-fi","https://ko-fi.com/{u}"),("WordPress","https://{u}.wordpress.com"),
+("Kaggle","https://www.kaggle.com/{u}"),("Hugging Face","https://huggingface.co/{u}"),
+("npm","https://www.npmjs.com/~{u}"),("PyPI","https://pypi.org/user/{u}/"),
+("Docker Hub","https://hub.docker.com/u/{u}"),("Steam","https://steamcommunity.com/id/{u}"),
+("Chess.com","https://www.chess.com/member/{u}"),("Letterboxd","https://letterboxd.com/{u}/"),
+("Last.fm","https://www.last.fm/user/{u}"),("Wattpad","https://www.wattpad.com/user/{u}"),
+("Product Hunt","https://www.producthunt.com/@{u}"),("Bluesky","https://bsky.app/profile/{u}.bsky.social"),
+("Threads","https://www.threads.net/@{u}"),("Mixcloud","https://www.mixcloud.com/{u}/"),
+("Giphy","https://giphy.com/{u}"),("Instructables","https://www.instructables.com/member/{u}/")
 ]
 
-async def fetch(client, url, method='GET', **kwargs):
+def esc(v): return html.escape(str(v), quote=True)
+def db():
+    c=sqlite3.connect(DB_PATH)
+    c.execute("""CREATE TABLE IF NOT EXISTS scans(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, qhash TEXT,
+      created TEXT, result TEXT)""")
+    c.commit()
+    return c
+def save(uid, kind, query, result):
     try:
-        return await client.request(method, url, follow_redirects=True, timeout=9, **kwargs)
-    except Exception:
-        return None
+        c=db()
+        c.execute("INSERT INTO scans(uid,kind,qhash,created,result) VALUES(?,?,?,?,?)",
+          (uid,kind,hashlib.sha256(query.encode()).hexdigest()[:16],
+           datetime.now(timezone.utc).isoformat(),json.dumps(result,ensure_ascii=False)[:60000]))
+        c.commit(); c.close()
+    except Exception: log.exception("history save failed")
+def menu():
+    return InlineKeyboardMarkup([
+      [InlineKeyboardButton("👤 Username",callback_data="h_username"),InlineKeyboardButton("📱 Телефон",callback_data="h_phone")],
+      [InlineKeyboardButton("✉️ Email",callback_data="h_email"),InlineKeyboardButton("🌐 IP",callback_data="h_ip")],
+      [InlineKeyboardButton("🧭 Домен",callback_data="h_domain"),InlineKeyboardButton("🔗 URL",callback_data="h_url")],
+      [InlineKeyboardButton("🔎 Публичный поиск",callback_data="h_search"),InlineKeyboardButton("🗂 История",callback_data="history")],
+      [InlineKeyboardButton("📄 Отчёт",callback_data="report")]
+    ])
+HELP={
+"h_username":"Команда: /username ник — публичные профильные URL-кандидаты и опциональный публичный поиск.",
+"h_phone":"Команда: /phone +48123456789 — формат, регион и тип номера; не поиск владельца.",
+"h_email":"Команда: /email name@example.com — MX, SPF, DMARC и DNS домена.",
+"h_ip":"Команда: /ip 8.8.8.8 — публичные IP-данные, ASN/ISP, PTR и приблизительная геолокация.",
+"h_domain":"Команда: /domain example.com — DNS, RDAP, сертификаты и публичные поддомены.",
+"h_url":"Команда: /url https://example.com — безопасная проверка публичного HTTP(S) ресурса.",
+"h_search":"Команда: /search запрос — публичные результаты Brave Search. Нужен BRAVE_SEARCH_API_KEY в Render."
+}
+async def session():
+    return aiohttp.ClientSession(timeout=TIMEOUT,headers={"User-Agent":"OSINT-Ultimate-Max/1.0"})
+async def request_json(url, headers=None):
+    async with LIMIT:
+        async with aiohttp.ClientSession(timeout=TIMEOUT,headers=headers or {"User-Agent":"OSINT-Ultimate-Max/1.0"}) as s:
+            async with s.get(url,allow_redirects=True) as r:
+                if r.status != 200: return None
+                return await r.json(content_type=None)
+async def dns_query(name, typ):
+    try:
+        ans=await dns.asyncresolver.resolve(name,typ,lifetime=5)
+        return [str(x) for x in ans]
+    except Exception: return []
+async def public_ips(host):
+    try:
+        infos=await asyncio.get_running_loop().getaddrinfo(host,None,type=socket.SOCK_STREAM)
+        ips=sorted({x[4][0] for x in infos})
+        if not ips or any(not ipaddress.ip_address(x).is_global for x in ips):
+            raise ValueError("Адрес локальный, приватный или зарезервированный")
+        return ips
+    except Exception as e: raise ValueError(f"DNS/защита URL: {e}")
+async def web_probe(url):
+    p=urlparse(url)
+    if p.scheme not in ("http","https") or not p.hostname: raise ValueError("Нужен корректный HTTP(S) URL")
+    ips=await public_ips(p.hostname)
+    # Disable redirects: prevents redirect-based SSRF to private services.
+    async with LIMIT:
+      async with aiohttp.ClientSession(timeout=TIMEOUT,headers={"User-Agent":"OSINT-Ultimate-Max/1.0"}) as s:
+       async with s.get(url,allow_redirects=False,ssl=True) as r:
+        body=await r.content.read(160000)
+        return {"status":r.status,"headers":dict(r.headers),"body":body.decode("utf-8","replace"),
+                "ips":ips,"final_url":str(r.url)}
+async def brave_search(q, count=8):
+    if not BRAVE_API_KEY: return None
+    headers={"Accept":"application/json","X-Subscription-Token":BRAVE_API_KEY}
+    url="https://api.search.brave.com/res/v1/web/search?q="+quote(q)+"&count="+str(count)
+    return await request_json(url,headers)
 
-def clean_domain(value: str) -> str:
-    value = value.strip().lower()
-    if '://' in value:
-        value = urlparse(value).hostname or ''
-    value = value.split('/')[0].split(':')[0].rstrip('.')
-    if not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', value):
-        raise ValueError('Укажи корректный домен, например example.com')
-    return value
-
-async def username_report(username):
-    username = username.strip().lstrip('@')
-    if not re.fullmatch(r'[A-Za-z0-9_.-]{2,30}', username):
-        raise ValueError('Ник должен содержать 2–30 символов: буквы, цифры, точку, _ или -')
-    results = []
-    limits = httpx.Limits(max_connections=8)
-    async with httpx.AsyncClient(headers=HTTP_HEADERS, limits=limits) as client:
-        sem = asyncio.Semaphore(6)
-        async def check(name, template):
-            async with sem:
-                url = template.format(username)
-                r = await fetch(client, url, 'GET', headers={'Range': 'bytes=0-2048'})
-                if r is None:
-                    return name, 'Не удалось проверить', url
-                # Avoid treating generic error/anti-bot pages as proof of a profile.
-                exists = r.status_code == 200
-                if name == 'GitHub' and r.status_code == 404: exists = False
-                return name, ('Возможный публичный профиль' if exists else f'Не найдено/недоступно (HTTP {r.status_code})'), url
-        results = await asyncio.gather(*(check(n, t) for n,t in USERNAME_SITES))
-    found = [(n,s,u) for n,s,u in results if s == 'Возможный публичный профиль']
-    lines = [f'🔎 <b>Проверка ника:</b> <code>{username}</code>', f'Проверено площадок: {len(results)}', f'Возможных совпадений: {len(found)}', '', '<b>Возможные профили:</b>']
-    if found:
-        lines += [f'• {n}: <a href="{u}">открыть</a>' for n,_,u in found]
-    else:
-        lines.append('Совпадений с HTTP 200 не обнаружено.')
-    lines += ['', '⚠️ Это предварительная проверка URL, не подтверждение личности. Некоторые сайты блокируют автоматические запросы или показывают страницы-заглушки.']
-    return '\n'.join(lines)
-
-async def domain_report(raw):
-    domain = clean_domain(raw)
-    resolver = dns.resolver.Resolver(); resolver.lifetime = 4
-    records = {}
-    for typ in ('A','AAAA','MX','NS','TXT'):
+async def username_cmd(update, context):
+    if not context.args: return await update.message.reply_text("Использование: /username ник")
+    u=" ".join(context.args).strip().lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{2,30}",u):
+        return await update.message.reply_text("Допустимы 2–30 символов: латиница, цифры, точка, _ и -.")
+    async with await session() as s:
+      async def probe(name,tmpl):
+        url=tmpl.format(u=quote(u,safe="._-"))
         try:
-            ans = await asyncio.to_thread(resolver.resolve, domain, typ)
-            records[typ] = [str(x).strip('"') for x in ans][:12]
-        except Exception:
-            records[typ] = []
-    txt = ' '.join(records['TXT'])
-    spf = 'есть' if 'v=spf1' in txt else 'не найден'
-    dmarc = 'не найден'
+          async with LIMIT:
+           async with s.get(url,allow_redirects=False) as r: return {"site":name,"url":url,"status":r.status}
+        except Exception: return {"site":name,"url":url,"status":None}
+      results=await asyncio.gather(*(probe(n,t) for n,t in PLATFORMS))
+    lines=[f"👤 <b>Username: {esc(u)}</b>","Проверка URL-кандидатов; код ответа не подтверждает профиль или личность."]
+    for x in results:
+      state=("HTTP "+str(x["status"])) if x["status"] else "недоступно"
+      lines.append(f'• <b>{esc(x["site"])}</b> — {esc(state)} — <a href="{esc(x["url"])}">ссылка</a>')
+    if BRAVE_API_KEY:
+      data=await brave_search('"'+u+'"')
+      web=(data or {}).get("web",{}).get("results",[])[:5]
+      lines.append("\n<b>Публичные поисковые совпадения:</b>")
+      for x in web: lines.append(f'• <a href="{esc(x.get("url",""))}">{esc(x.get("title","результат"))}</a> — {esc(x.get("description","")[:180])}')
+    save(update.effective_user.id,"username",u,{"profiles":results})
+    await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML,disable_web_page_preview=True)
+
+async def phone_cmd(update, context):
+    raw=" ".join(context.args)
+    if not raw: return await update.message.reply_text("Использование: /phone +48123456789")
     try:
-        a = await asyncio.to_thread(resolver.resolve, '_dmarc.'+domain, 'TXT')
-        dmarc = '; '.join(str(x).strip('"') for x in a)[:400]
-    except Exception: pass
-    cert = 'не проверен'
+      p=phonenumbers.parse(raw,None)
+      res={"e164":phonenumbers.format_number(p,phonenumbers.PhoneNumberFormat.E164),
+           "region":phonenumbers.region_code_for_number(p),"valid":phonenumbers.is_valid_number(p),
+           "possible":phonenumbers.is_possible_number(p),"type":str(phonenumbers.number_type(p))}
+      msg=["📱 <b>Телефон</b>",f"E.164: <code>{esc(res['e164'])}</code>",
+           f"Регион: {esc(res['region'] or 'не определён')}",f"Тип: {esc(res['type'])}",
+           f"Возможен: {res['possible']}",f"Валиден по плану нумерации: {res['valid']}",
+           "Не определяет владельца, абонента или точное местоположение."]
+    except Exception as e: return await update.message.reply_text("Не удалось разобрать номер: "+esc(e),parse_mode=ParseMode.HTML)
+    save(update.effective_user.id,"phone",raw,res)
+    await update.message.reply_text("\n".join(msg),parse_mode=ParseMode.HTML)
+
+async def email_cmd(update, context):
+    raw=" ".join(context.args).strip()
+    if not raw or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",raw):
+      return await update.message.reply_text("Использование: /email name@example.com")
+    domain=raw.rsplit("@",1)[1].lower()
+    mx=await dns_query(domain,"MX"); txt=await dns_query(domain,"TXT"); dmarc=await dns_query("_dmarc."+domain,"TXT")
+    spf=[x for x in txt if "v=spf1" in x.lower()]
+    dmarc1=[x for x in dmarc if "v=dmarc1" in x.lower()]
+    a=await dns_query(domain,"A"); aaaa=await dns_query(domain,"AAAA")
+    res={"domain":domain,"mx":mx,"spf":spf,"dmarc":dmarc1,"a":a,"aaaa":aaaa}
+    lines=["✉️ <b>Email / домен</b>",f"Адрес: <code>{esc(raw)}</code>",f"MX: {esc('; '.join(mx) or 'не найдено')}",
+           f"SPF: {esc('; '.join(spf) or 'не найден')}",f"DMARC: {esc('; '.join(dmarc1) or 'не найден')}",
+           f"A: {esc(', '.join(a) or 'нет')}",f"AAAA: {esc(', '.join(aaaa) or 'нет')}",
+           "Проверка не подтверждает существование почтового ящика или его владельца."]
+    save(update.effective_user.id,"email",raw,res)
+    await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML)
+
+async def ip_cmd(update, context):
+    raw=" ".join(context.args).strip()
     try:
-        def cert_check():
-            ctx = ssl.create_default_context()
-            with socket.create_connection((domain,443), timeout=5) as sock:
-                with ctx.wrap_socket(sock, server_hostname=domain) as ss:
-                    c = ss.getpeercert()
-                    return c.get('notAfter','unknown')
-        cert = await asyncio.to_thread(cert_check)
-    except Exception as e: cert = 'HTTPS/сертификат недоступен'
-    subs = []
-    async with httpx.AsyncClient(headers=HTTP_HEADERS, timeout=10) as client:
-        r = await fetch(client, f'https://crt.sh/?q=%25.{domain}&output=json')
-        if r and r.status_code == 200:
-            try:
-                seen=set()
-                for item in r.json():
-                    for host in item.get('name_value','').splitlines():
-                        host=host.lower().strip().lstrip('*.')
-                        if host.endswith('.'+domain) and host not in seen and len(seen)<25:
-                            seen.add(host)
-                subs=sorted(seen)
-            except Exception: pass
-    lines=[f'🌐 <b>Анализ домена:</b> <code>{domain}</code>']
-    for typ in ('A','AAAA','MX','NS'):
-        lines.append(f'\n<b>{typ}:</b> ' + (', '.join(records[typ]) if records[typ] else 'не найдены'))
-    lines += [f'\n<b>SPF:</b> {spf}', f'<b>DMARC:</b> {dmarc}', f'<b>Сертификат TLS:</b> {cert}', '', '<b>Поддомены из Certificate Transparency:</b>']
-    lines += [f'• <code>{s}</code>' for s in subs[:20]] if subs else ['Не найдены или источник временно недоступен.']
-    lines += ['', '<a href="https://rdap.org/domain/'+domain+'">Открыть RDAP/регистрационные данные</a>', '⚠️ DNS/CT-данные могут быть неполными и не доказывают принадлежность домена конкретному человеку.']
-    return '\n'.join(lines)
+      ip=ipaddress.ip_address(raw)
+      if not ip.is_global: raise ValueError("Разрешены только публичные IP")
+      data=await request_json("https://ipwho.is/"+str(ip))
+      if not data or data.get("success") is False: raise ValueError("Внешний IP-источник недоступен")
+      conn=data.get("connection") or {}; tz=data.get("timezone") or {}
+      try: ptr=socket.gethostbyaddr(str(ip))[0]
+      except Exception: ptr="не найден"
+      res={"ip":str(ip),"country":data.get("country"),"region":data.get("region"),"city":data.get("city"),
+           "isp":conn.get("isp"),"org":conn.get("org"),"asn":conn.get("asn"),"timezone":tz.get("id"),"ptr":ptr}
+      lines=["🌐 <b>Публичный IP</b>",f"IP: <code>{esc(ip)}</code>",
+       f"Страна / регион / город: {esc(res['country'])} / {esc(res['region'])} / {esc(res['city'])}",
+       f"ISP: {esc(res['isp'])}",f"Организация: {esc(res['org'])}",f"ASN: {esc(res['asn'])}",
+       f"Часовой пояс: {esc(res['timezone'])}",f"PTR: {esc(ptr)}",
+       "Геолокация IP приблизительная; это не адрес человека."]
+      save(update.effective_user.id,"ip",raw,res)
+      await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML)
+    except Exception as e: await update.message.reply_text("Ошибка: "+esc(e),parse_mode=ParseMode.HTML)
 
-async def email_report(raw):
-    email = raw.strip().lower()
-    if len(email)>254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", email):
-        raise ValueError('Укажи корректный email в формате name@example.com')
-    domain = email.rsplit('@',1)[1]
-    resolver=dns.resolver.Resolver(); resolver.lifetime=4
+async def rdap_domain(domain):
+    data=await request_json("https://rdap.org/domain/"+quote(domain))
+    if not data: return None
+    ev=data.get("events",[])
+    return {"handle":data.get("handle"),"status":data.get("status",[]),
+      "created":next((x.get("eventDate") for x in ev if x.get("eventAction")=="registration"),None),
+      "updated":next((x.get("eventDate") for x in ev if x.get("eventAction")=="last changed"),None),
+      "expires":next((x.get("eventDate") for x in ev if x.get("eventAction")=="expiration"),None),
+      "nameservers":[x.get("ldhName") for x in data.get("nameservers",[]) if x.get("ldhName")][:15]}
+
+async def domain_cmd(update, context):
+    raw=" ".join(context.args).strip().lower().rstrip(".")
+    if "://" in raw: raw=urlparse(raw).hostname or ""
+    if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",raw):
+      return await update.message.reply_text("Использование: /domain example.com")
+    dns={}
+    for typ in ("A","AAAA","MX","NS","TXT","CAA","SOA"):
+      dns[typ]=await dns_query(raw,typ)
+    rdap=await rdap_domain(raw)
+    certs=await request_json("https://crt.sh/?q=%25."+quote(raw)+"&output=json")
+    names=sorted({n.strip().lower() for c in (certs or [])[:1500] for n in c.get("name_value","").splitlines() if n.strip()})
+    res={"domain":raw,"dns":dns,"rdap":rdap,"certificate_names":names[:250]}
+    lines=[f"🧭 <b>Домен: {esc(raw)}</b>"]
+    for typ,vals in dns.items(): lines.append(f"<b>{typ}</b>: {esc('; '.join(vals[:8]) or 'нет данных')}")
+    if rdap:
+      lines.append("\n<b>RDAP:</b>")
+      for k,label in [("created","Создан"),("updated","Изменён"),("expires","Истекает")]:
+        if rdap.get(k): lines.append(f"{label}: {esc(rdap[k])}")
+      if rdap.get("nameservers"): lines.append("NS: "+esc(", ".join(rdap["nameservers"])))
+    lines.append(f"\n<b>Certificate Transparency:</b> найдено имён: {len(names)}")
+    lines.extend("• "+esc(x) for x in names[:35])
+    if len(names)>35: lines.append(f"… ещё {len(names)-35}")
+    lines.append("CT-имена могут быть историческими и не означают, что поддомен сейчас доступен.")
+    save(update.effective_user.id,"domain",raw,res)
+    await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML,disable_web_page_preview=True)
+
+async def url_cmd(update, context):
+    raw=" ".join(context.args).strip()
+    if not raw: return await update.message.reply_text("Использование: /url https://example.com")
+    url=raw if "://" in raw else "https://"+raw
     try:
-        mx=await asyncio.to_thread(resolver.resolve,domain,'MX')
-        mxs=sorted([f'{x.preference} {x.exchange}' for x in mx])
-    except Exception: mxs=[]
-    try:
-        txt=await asyncio.to_thread(resolver.resolve,domain,'TXT')
-        spf=any('v=spf1' in str(x).lower() for x in txt)
-    except Exception: spf=False
-    try:
-        dm=await asyncio.to_thread(resolver.resolve,'_dmarc.'+domain,'TXT')
-        dmarc='; '.join(str(x).strip('"') for x in dm)
-    except Exception: dmarc='не найден'
-    return (f'✉️ <b>Email — техническая проверка</b>\nАдрес: <code>{email}</code>\nДомен: <code>{domain}</code>\n'
-            f'MX: {", ".join(mxs) if mxs else "не найдены"}\nSPF: {"найден" if spf else "не найден"}\nDMARC: {dmarc}\n\n'
-            '⚠️ Проверка не подтверждает существование почтового ящика или личность владельца. Содержимое писем и закрытые базы не проверяются.')
+      data=await web_probe(url); headers={k.lower():v for k,v in data["headers"].items()}
+      body=data["body"].lower(); tech=[]
+      for needle,name in [("wp-content","WordPress"),("cdn.shopify.com","Shopify"),("__next_data__","Next.js"),
+       ("data-reactroot","React"),("ng-version","Angular"),("/_nuxt/","Nuxt"),("static.wixstatic.com","Wix")]:
+        if needle in body: tech.append(name)
+      for key,needle,name in [("server","nginx","nginx"),("server","cloudflare","Cloudflare"),("server","apache","Apache"),("x-powered-by","php","PHP")]:
+        if needle in headers.get(key,"").lower(): tech.append(name)
+      res={"url":url,"status":data["status"],"ips":data["ips"],"headers":data["headers"],"technologies":sorted(set(tech))}
+      interesting=["server","content-type","strict-transport-security","content-security-policy","x-frame-options","x-content-type-options","referrer-policy","permissions-policy","location"]
+      lines=["🔗 <b>Проверка URL</b>",f"HTTP: {data['status']}",f"IP: {esc(', '.join(data['ips']))}",
+       "Технологии (эвристика): "+esc(", ".join(sorted(set(tech))) or "не определены")]
+      for h in interesting:
+       if h in headers: lines.append(f"{esc(h)}: {esc(headers[h][:250])}")
+      lines.append("Редиректы не переходятся. Технологии определяются приблизительно; это не пентест.")
+      save(update.effective_user.id,"url",url,res)
+      await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML,disable_web_page_preview=True)
+    except Exception as e: await update.message.reply_text("Запрос заблокирован или не удался: "+esc(e),parse_mode=ParseMode.HTML)
 
-def phone_report(raw):
-    try:
-        num=phonenumbers.parse(raw.strip(), None)
-    except Exception:
-        raise ValueError('Введи номер с кодом страны, например +4915112345678')
-    if not phonenumbers.is_possible_number(num): raise ValueError('Номер не похож на корректный. Добавь международный код, например +49.')
-    valid=phonenumbers.is_valid_number(num)
-    region=geocoder.description_for_number(num,'ru') or 'не определён'
-    oper=carrier.name_for_number(num,'ru') or 'не определён по доступным метаданным'
-    zones=', '.join(phone_timezone.time_zones_for_number(num)) or 'не определён'
-    return (f'📱 <b>Технический анализ номера</b>\nФормат: <code>{phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164)}</code>\n'
-            f'Возможный регион нумерации: {region}\nОператор из справочных метаданных: {oper}\nЧасовой пояс: {zones}\n'
-            f'Формат валиден по плану нумерации: {"да" if valid else "нет"}\n\n'
-            '⚠️ Это не поиск владельца. Перенос номера между операторами и виртуальные номера могут делать сведения об операторе неточными.')
+async def search_cmd(update, context):
+    q=" ".join(context.args).strip()
+    if not q: return await update.message.reply_text("Использование: /search поисковый запрос")
+    if not BRAVE_API_KEY: return await update.message.reply_text("Публичный поиск не включён. Добавь BRAVE_SEARCH_API_KEY в Render Environment. Ключ можно получить у Brave Search API.")
+    data=await brave_search(q,8)
+    rows=(data or {}).get("web",{}).get("results",[])
+    if not rows: return await update.message.reply_text("Нет результатов или поисковый API временно недоступен.")
+    lines=["🔎 <b>Публичный веб-поиск</b>"]
+    for x in rows:
+      lines.append(f'• <a href="{esc(x.get("url",""))}">{esc(x.get("title","Результат"))}</a>\n{esc(x.get("description","")[:240])}')
+    save(update.effective_user.id,"search",q,{"results":rows})
+    await update.message.reply_text("\n\n".join(lines),parse_mode=ParseMode.HTML,disable_web_page_preview=True)
 
-async def ip_report(raw):
-    try: ip=ipaddress.ip_address(raw.strip())
-    except ValueError: raise ValueError('Укажи корректный IPv4 или IPv6 адрес.')
-    if not ip.is_global: raise ValueError('Можно анализировать только публичный IP. Частные и локальные адреса не обрабатываются.')
-    async with httpx.AsyncClient(headers=HTTP_HEADERS, timeout=8) as client:
-        r=await fetch(client, f'https://ipwho.is/{ip}')
-    if not r or r.status_code!=200: raise ValueError('Источник геоданных временно недоступен.')
-    d=r.json()
-    if not d.get('success',True): raise ValueError('Источник не вернул данные по этому IP.')
-    conn=d.get('connection') or {}
-    return (f'🛰️ <b>Публичный IP:</b> <code>{ip}</code>\nСтрана: {d.get("country") or "—"}\nРегион/город: {d.get("region") or "—"} / {d.get("city") or "—"}\n'
-            f'Провайдер/организация: {conn.get("isp") or "—"}\nASN: {conn.get("asn") or "—"}\nТип: {conn.get("type") or "—"}\n'
-            f'Координаты приблизительные: {d.get("latitude","—")}, {d.get("longitude","—")}\n\n'
-            '⚠️ Геолокация IP приблизительная и обычно указывает на сеть/узел провайдера, а не точный адрес человека.')
+async def history_cmd(update, context):
+    c=db(); rows=c.execute("SELECT kind,qhash,created FROM scans WHERE uid=? ORDER BY id DESC LIMIT 12",(update.effective_user.id,)).fetchall(); c.close()
+    if not rows: return await update.message.reply_text("История пока пуста.")
+    lines=["🗂 <b>История (последние 12)</b>"]
+    for k,h,t in rows: lines.append(f"• {esc(t[:19])} UTC | {esc(k)} | <code>{esc(h)}</code>")
+    lines.append("Для приватности сохраняется хеш запроса, а не исходный запрос.")
+    await update.message.reply_text("\n".join(lines),parse_mode=ParseMode.HTML)
 
-HELP = ('<b>OSINT PRO — меню</b>\n\nОтправь команду с данными:\n'
-        '<code>/user nickname</code> — публичные профили по нику\n'
-        '<code>/email name@example.com</code> — MX/SPF/DMARC\n'
-        '<code>/phone +4915112345678</code> — метаданные номера\n'
-        '<code>/ip 8.8.8.8</code> — публичный IP\n'
-        '<code>/domain example.com</code> — DNS, TLS, публичные поддомены\n\n'
-        'Можно также просто отправить данные, а затем выбрать тип проверки кнопкой.\n\n'
-        'Работаем только с публичными источниками и техническими метаданными.')
+async def report_cmd(update, context):
+    c=db(); row=c.execute("SELECT kind,created,result FROM scans WHERE uid=? ORDER BY id DESC LIMIT 1",(update.effective_user.id,)).fetchone(); c.close()
+    if not row: return await update.message.reply_text("Сначала выполни проверку.")
+    kind,created,result=row
+    report=("OSINT ULTIMATE MAX — REPORT\nUTC: "+created+"\nType: "+kind+"\n\n"+
+            json.dumps(json.loads(result),ensure_ascii=False,indent=2))
+    f=io.BytesIO(report.encode("utf-8")); f.name="osint_report_"+kind+".txt"
+    await update.message.reply_document(f,caption="Последний результат. Данные могут быть неполными и требуют проверки.")
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb=[[InlineKeyboardButton('🔎 Ник',callback_data='user'),InlineKeyboardButton('✉️ Email',callback_data='email')],
-        [InlineKeyboardButton('📱 Телефон',callback_data='phone'),InlineKeyboardButton('🛰️ IP',callback_data='ip')],
-        [InlineKeyboardButton('🌐 Домен',callback_data='domain')]]
-    await update.message.reply_text('🛡️ <b>OSINT PRO запущен</b>\nВыбери тип анализа или отправь /help.',parse_mode='HTML',reply_markup=InlineKeyboardMarkup(kb))
-
-async def help_cmd(update, context): await update.message.reply_text(HELP,parse_mode='HTML',disable_web_page_preview=True)
-
-async def run_check(update, context, kind, value):
-    msg=await update.effective_message.reply_text('⏳ Проверяю публичные источники…')
-    try:
-        funcs={'user':username_report,'email':email_report,'phone':phone_report,'ip':ip_report,'domain':domain_report}
-        result=await funcs[kind](value)
-        await msg.edit_text(result,parse_mode='HTML',disable_web_page_preview=True)
-    except ValueError as e: await msg.edit_text('⚠️ '+str(e))
-    except Exception: await msg.edit_text('Не удалось выполнить проверку. Попробуй позже или проверь формат данных.')
-
-async def cmd_factory(update, context, kind):
-    value=' '.join(context.args).strip()
-    if not value:
-        await update.message.reply_text('Укажи значение после команды. Например: /'+kind+' '+({'user':'nickname','email':'name@example.com','phone':'+4915112345678','ip':'8.8.8.8','domain':'example.com'}[kind]))
-        return
-    await run_check(update,context,kind,value)
-
-async def cmd_user(u,c): await cmd_factory(u,c,'user')
-async def cmd_email(u,c): await cmd_factory(u,c,'email')
-async def cmd_phone(u,c): await cmd_factory(u,c,'phone')
-async def cmd_ip(u,c): await cmd_factory(u,c,'ip')
-async def cmd_domain(u,c): await cmd_factory(u,c,'domain')
-
-async def choose(update, context):
+async def start(update, context):
+    await update.message.reply_text(
+      "🛡 <b>OSINT ULTIMATE MAX</b>\nМодульные проверки открытых источников и публичных технических данных.\n"
+      "Выбери инструмент. Команды: /username /phone /email /ip /domain /url /search /history /report",
+      parse_mode=ParseMode.HTML,reply_markup=menu())
+async def callbacks(update, context):
     q=update.callback_query; await q.answer()
-    kind=q.data
-    context.user_data['pending_kind']=kind
-    prompts={'user':'Отправь ник без @.','email':'Отправь email.','phone':'Отправь номер с кодом страны, например +49…','ip':'Отправь публичный IP.','domain':'Отправь домен, например example.com.'}
-    await q.message.reply_text(prompts[kind])
-
-async def text_handler(update, context):
-    value=update.message.text.strip()
-    kind=context.user_data.pop('pending_kind',None)
-    if kind:
-        await run_check(update,context,kind,value); return
-    kb=[[InlineKeyboardButton('Ник',callback_data='user'),InlineKeyboardButton('Email',callback_data='email')],
-        [InlineKeyboardButton('Телефон',callback_data='phone'),InlineKeyboardButton('IP',callback_data='ip')],
-        [InlineKeyboardButton('Домен',callback_data='domain')]]
-    await update.message.reply_text('Что проверяем?',reply_markup=InlineKeyboardMarkup(kb))
-
+    if q.data=="history": await history_cmd(update,context)
+    elif q.data=="report": await report_cmd(update,context)
+    elif q.data in HELP: await q.message.reply_text(HELP[q.data])
 async def error_handler(update, context):
-    # Do not log user-submitted values or secrets.
-    print('Update processing error:', type(context.error).__name__)
-
+    log.exception("Update failed",exc_info=context.error)
+    if update and update.effective_message:
+      await update.effective_message.reply_text("Ошибка обработки. Попробуй позже.")
 def main():
-    app=Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('help',help_cmd))
-    app.add_handler(CommandHandler('user',cmd_user)); app.add_handler(CommandHandler('email',cmd_email))
-    app.add_handler(CommandHandler('phone',cmd_phone)); app.add_handler(CommandHandler('ip',cmd_ip)); app.add_handler(CommandHandler('domain',cmd_domain))
-    app.add_handler(CallbackQueryHandler(choose)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
+    if not TOKEN: raise RuntimeError("BOT_TOKEN is missing")
+    app=Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler(["start","help"],start))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    for name,fn in [("username",username_cmd),("phone",phone_cmd),("email",email_cmd),
+                    ("ip",ip_cmd),("domain",domain_cmd),("url",url_cmd),("search",search_cmd),
+                    ("history",history_cmd),("report",report_cmd)]:
+      app.add_handler(CommandHandler(name,fn))
     app.add_error_handler(error_handler)
-    app.run_webhook(listen='0.0.0.0',port=PORT,url_path=BOT_TOKEN.split(':',1)[0],webhook_url=f'{RENDER_EXTERNAL_URL}/{BOT_TOKEN.split(":",1)[0]}',secret_token=WEBHOOK_SECRET,drop_pending_updates=True)
-
-if __name__=='__main__': main()
+    if WEBHOOK_URL:
+      app.run_webhook(listen="0.0.0.0",port=PORT,url_path=WEBHOOK_PATH,
+        webhook_url=WEBHOOK_URL.rstrip("/")+"/"+WEBHOOK_PATH,
+        secret_token=WEBHOOK_SECRET or None)
+    else:
+      app.run_polling()
+if __name__=="__main__": main()
