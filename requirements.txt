@@ -1,4 +1,4 @@
-python-telegram-bot[webhooks]>=21,<23
-phonenumbers>=8.13
-dnspython>=2.6
-requests>=2.31
+python-telegram-bot[webhooks]==21.10
+httpx==0.28.1
+dnspython==2.7.0
+phonenumbers==9.0.10
